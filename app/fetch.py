@@ -63,7 +63,7 @@ RH_NAMESPACES = [
     ("rhaii", "Red Hat (RHAI)", [
         "vllm-cuda-rhel9", "vllm-rocm-rhel9", "vllm-cpu-rhel9",
         "vllm-tpu-rhel9", "vllm-neuron-rhel9", "vllm-spyre-rhel9",
-        "vllm-gaudi-rhel9",
+        "vllm-gaudi-rhel9", "vllm-rubin-rhel9",
     ]),
     ("rhaiis-preview", "Red Hat (RHAI Preview)", [
         "vllm-cuda-rhel9",
@@ -79,7 +79,7 @@ RH_NAMESPACES = [
     ("rhaii-fast", "Red Hat (RHAI Fast)", [
         "vllm-cuda-rhel9", "vllm-rocm-rhel9", "vllm-cpu-rhel9",
         "vllm-tpu-rhel9", "vllm-neuron-rhel9", "vllm-spyre-rhel9",
-        "vllm-gaudi-rhel9",
+        "vllm-gaudi-rhel9", "vllm-rubin-rhel9",
     ]),
 ]
 
@@ -104,12 +104,20 @@ def skopeo_list_tags(image):
     return json.loads(result.stdout).get("Tags", [])
 
 
-def skopeo_inspect(image_ref):
+# Hardware types whose images are only published for a non-amd64 architecture.
+HARDWARE_ARCH_OVERRIDE = {"rubin": "arm64"}
+
+
+def arch_for_hardware(hw):
+    return HARDWARE_ARCH_OVERRIDE.get(hw, "amd64")
+
+
+def skopeo_inspect(image_ref, arch="amd64"):
     """Return the full skopeo inspect dict (not just labels)."""
     result = subprocess.run(
         [
             "skopeo", "inspect",
-            "--override-arch", "amd64", "--override-os", "linux",
+            "--override-arch", arch, "--override-os", "linux",
             f"--authfile={AUTH_FILE}",
             f"docker://{image_ref}",
         ],
@@ -254,7 +262,7 @@ def build_fallback_urls(minor, hw, cuda_short, wheel_release=""):
     return urls
 
 
-def layer_inspect(repo, tag):
+def layer_inspect(repo, tag, arch="amd64"):
     """
     Inspect RH image layers to get both vllm_version and os_name in one auth session.
     - os_name: extracted from /etc/os-release in the first (base) layer, cached by digest.
@@ -305,7 +313,7 @@ def layer_inspect(repo, tag):
     if "manifests" in ml:
         amd64_digest = next(
             (m["digest"] for m in ml["manifests"]
-             if m.get("platform", {}).get("architecture") == "amd64"),
+             if m.get("platform", {}).get("architecture") == arch),
             None,
         )
         if not amd64_digest:
@@ -636,11 +644,13 @@ def resolve_vllm_mapping(images):
         display_name = img_entry["version"] or img_entry["tag"]
         image_ref = img_entry["pull"]
 
+        arch = arch_for_hardware(hw)
+
         is_floating = bool(re.fullmatch(r'\d+\.\d+', img_entry["tag"]))
         stale = False
         if image_ref in prior and is_floating:
             cached_digest = prior[image_ref].get("digest")
-            current_digest = skopeo_inspect(image_ref).get("Digest")
+            current_digest = skopeo_inspect(image_ref, arch).get("Digest")
             if current_digest and current_digest != cached_digest:
                 print(f"  {image_ref} (floating tag updated — re-inspecting)", file=sys.stderr)
                 stale = True
@@ -650,7 +660,7 @@ def resolve_vllm_mapping(images):
             entry = prior[image_ref]
         else:
             print(f"  Inspecting {image_ref} ...", file=sys.stderr)
-            raw = skopeo_inspect(image_ref)
+            raw = skopeo_inspect(image_ref, arch)
             labels = raw.get("Labels", {})
             digest = raw.get("Digest")
 
@@ -697,7 +707,7 @@ def resolve_vllm_mapping(images):
 
             if not vllm_version and img_entry["registry"] == RH_REGISTRY:
                 print(f"    Falling back to layer inspection ...", file=sys.stderr)
-                layer_vllm, layer_os = layer_inspect(img_entry["repository"], img_entry["tag"])
+                layer_vllm, layer_os = layer_inspect(img_entry["repository"], img_entry["tag"], arch)
                 if layer_vllm:
                     vllm_version = layer_vllm
                     print(f"    {display_name} ({hw}) → vLLM {vllm_version} (layer)", file=sys.stderr)
